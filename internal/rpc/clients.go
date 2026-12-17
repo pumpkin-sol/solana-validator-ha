@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -244,14 +245,168 @@ func (c *Client) GetSlot(ctx context.Context) (uint64, error) {
 	})
 }
 
-// GetClusterNodes tries each RPC client in order and returns the first successful response
+// Cross-checking across endpoints.
+//
+// With a single endpoint, every call uses that endpoint. With several, taking the first answer
+// that arrives lets one endpoint with an incomplete gossip table decide a failover: a healthy
+// passive takes over because the active is missing from that one view, or a healthy active
+// demotes itself because it is. GetClusterNodes and GetVoteLag therefore ask every configured
+// endpoint at once and combine the answers, so that a single wrong endpoint cannot decide
+// anything. All other calls keep using the first endpoint that answers.
+
+// voteLagFreshnessSlots is how far an endpoint's processed slot may trail the best endpoint and
+// still be believed about vote lag. An endpoint that stopped following the chain reports a small,
+// frozen lag forever and must not hide a real outage.
+const voteLagFreshnessSlots = 64
+
+// endpointAnswer is one endpoint's answer in a fan-out.
+type endpointAnswer[T any] struct {
+	url    string
+	result T
+	err    error
+}
+
+// askAll runs op against every configured endpoint at once, each under the client's timeout,
+// and returns the answers in configuration order. Cooldowns and lastSuccessfulURL are updated
+// here, on the caller's goroutine, exactly as executeWithRetry does.
+func askAll[T any](c *Client, ctx context.Context, op rpcOperation[T]) []endpointAnswer[T] {
+	answers := make([]endpointAnswer[T], len(c.urls))
+	var wg sync.WaitGroup
+	for i, url := range c.urls {
+		answers[i].url = url
+		client, exists := c.clients[url]
+		if !exists {
+			answers[i].err = fmt.Errorf("no client for endpoint")
+			continue
+		}
+		wg.Add(1)
+		go func(i int, client *rpc.Client) {
+			defer wg.Done()
+			answers[i].err = c.withTimeout(ctx, func(timeoutCtx context.Context) error {
+				var err error
+				answers[i].result, err = op.execute(client, timeoutCtx)
+				return err
+			})
+		}(i, client)
+	}
+	wg.Wait()
+	for _, a := range answers {
+		if a.err == nil {
+			c.lastSuccessfulURL = a.url
+			continue
+		}
+		if ctx.Err() == nil {
+			switch {
+			case isPermanentHTTPError(a.err):
+				c.coolDown(a.url, op.name, "RPC endpoint rate-limited or access forbidden, cooling down")
+			case isTransportError(a.err):
+				c.coolDown(a.url, op.name, "RPC endpoint unreachable or timed out, cooling down")
+			}
+		}
+		c.logger.Debug("method call failed", "method", op.name, "error", c.diagnosticError(a.url, a.err), "rpc_url", c.urlLabel(a.url))
+	}
+	return answers
+}
+
+// allFailed builds the same error executeWithRetry returns when no endpoint answered.
+func allFailed[T any](c *Client, name string, answers []endpointAnswer[T]) error {
+	urls := make([]string, 0, len(answers))
+	callErrors := make([]error, 0, len(answers))
+	diagnosticErrors := make([]error, 0, len(answers))
+	for _, a := range answers {
+		urls = append(urls, c.urlLabel(a.url))
+		callErrors = append(callErrors, a.err)
+		diagnosticErrors = append(diagnosticErrors, c.diagnosticError(a.url, a.err))
+	}
+	if len(callErrors) > 0 && allMethodNotFound(callErrors) {
+		return fmt.Errorf("%s on %v: %w", name, urls, ErrMethodNotFound)
+	}
+	return fmt.Errorf("method call failed on all RPC endpoints method: %s, attempted_urls: %v, errors: %v", name, urls, diagnosticErrors)
+}
+
+// mergeClusterNodes combines the gossip tables of several endpoints. A node is in gossip when
+// any endpoint lists it, so an endpoint with an incomplete table cannot make a node disappear.
+// When endpoints disagree about a node's gossip address (an identity that has just moved), the
+// address most of them report wins; a tie goes to the endpoint listed first.
+func mergeClusterNodes(lists [][]*rpc.GetClusterNodesResult) []*rpc.GetClusterNodesResult {
+	type candidate struct {
+		node  *rpc.GetClusterNodesResult
+		votes int
+	}
+	order := []string{}
+	byPubkey := map[string][]*candidate{}
+	for _, list := range lists {
+		for _, node := range list {
+			if node == nil {
+				continue
+			}
+			key := node.Pubkey.String()
+			gossip := ""
+			if node.Gossip != nil {
+				gossip = *node.Gossip
+			}
+			candidates, seen := byPubkey[key]
+			if !seen {
+				order = append(order, key)
+			}
+			matched := false
+			for _, cand := range candidates {
+				candGossip := ""
+				if cand.node.Gossip != nil {
+					candGossip = *cand.node.Gossip
+				}
+				if candGossip == gossip {
+					cand.votes++
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				byPubkey[key] = append(candidates, &candidate{node: node, votes: 1})
+			}
+		}
+	}
+	merged := make([]*rpc.GetClusterNodesResult, 0, len(order))
+	for _, key := range order {
+		best := byPubkey[key][0]
+		for _, cand := range byPubkey[key][1:] {
+			if cand.votes > best.votes {
+				best = cand
+			}
+		}
+		merged = append(merged, best.node)
+	}
+	return merged
+}
+
+// GetClusterNodes returns the cluster's gossip table. With one endpoint it is that endpoint's
+// answer; with several it is the combination of every endpoint that answered.
 func (c *Client) GetClusterNodes(ctx context.Context) ([]*rpc.GetClusterNodesResult, error) {
-	return executeWithRetry(c, ctx, rpcOperation[[]*rpc.GetClusterNodesResult]{
+	op := rpcOperation[[]*rpc.GetClusterNodesResult]{
 		name: "GetClusterNodes",
 		execute: func(client *rpc.Client, ctx context.Context) ([]*rpc.GetClusterNodesResult, error) {
 			return client.GetClusterNodes(ctx)
 		},
-	})
+	}
+	if len(c.urls) <= 1 {
+		return executeWithRetry(c, ctx, op)
+	}
+	answers := askAll(c, ctx, op)
+	lists := make([][]*rpc.GetClusterNodesResult, 0, len(answers))
+	sizes := make([]string, 0, len(answers))
+	for _, a := range answers {
+		if a.err != nil {
+			continue
+		}
+		lists = append(lists, a.result)
+		sizes = append(sizes, fmt.Sprintf("%s=%d", c.urlLabel(a.url), len(a.result)))
+	}
+	if len(lists) == 0 {
+		return nil, allFailed(c, op.name, answers)
+	}
+	merged := mergeClusterNodes(lists)
+	c.logger.Debug("cluster nodes combined across endpoints", "answered", len(lists), "of", len(answers), "sizes", sizes, "combined", len(merged))
+	return merged, nil
 }
 
 // GetIdentity gets the identity from the first working RPC client
@@ -309,10 +464,39 @@ func (v VoteLag) Slots() uint64 {
 	return v.ProcessedSlot - v.LastVote
 }
 
-// GetVoteLag reads a vote account and the processed slot from one RPC node. Unstaked and
-// delinquent accounts are included, so Found is false only when the node knows no such account.
+// pickVoteLag chooses among the vote lags several endpoints reported: endpoints that trail the
+// best processed slot by more than voteLagFreshnessSlots are set aside, then an answer that
+// knows the vote account beats one that does not, and the smallest lag wins. The votes count as
+// not landing only when every endpoint that follows the chain says so.
+func pickVoteLag(lags []VoteLag) VoteLag {
+	var tip uint64
+	for _, lag := range lags {
+		tip = max(tip, lag.ProcessedSlot)
+	}
+	best, have := VoteLag{}, false
+	for _, lag := range lags {
+		if tip-lag.ProcessedSlot > voteLagFreshnessSlots {
+			continue
+		}
+		switch {
+		case !have:
+			best, have = lag, true
+		case lag.Found != best.Found:
+			if lag.Found {
+				best = lag
+			}
+		case lag.Slots() < best.Slots():
+			best = lag
+		}
+	}
+	return best
+}
+
+// GetVoteLag reads a vote account and the processed slot, each pair from one RPC node. Unstaked
+// and delinquent accounts are included, so Found is false only when the node knows no such
+// account. With several endpoints every one is asked and pickVoteLag chooses.
 func (c *Client) GetVoteLag(ctx context.Context, votePubkey solana.PublicKey) (VoteLag, error) {
-	return executeWithRetry(c, ctx, rpcOperation[VoteLag]{
+	op := rpcOperation[VoteLag]{
 		name: "GetVoteLag",
 		execute: func(client *rpc.Client, ctx context.Context) (VoteLag, error) {
 			keepUnstakedDelinquents := true
@@ -340,7 +524,21 @@ func (c *Client) GetVoteLag(ctx context.Context, votePubkey solana.PublicKey) (V
 			}
 			return lag, nil
 		},
-	})
+	}
+	if len(c.urls) <= 1 {
+		return executeWithRetry(c, ctx, op)
+	}
+	answers := askAll(c, ctx, op)
+	lags := make([]VoteLag, 0, len(answers))
+	for _, a := range answers {
+		if a.err == nil {
+			lags = append(lags, a.result)
+		}
+	}
+	if len(lags) == 0 {
+		return VoteLag{}, allFailed(c, op.name, answers)
+	}
+	return pickVoteLag(lags), nil
 }
 
 // BLSPubkey is a compressed BLS public key, as stored in a vote account.
